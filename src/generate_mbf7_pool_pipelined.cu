@@ -303,12 +303,18 @@ int count_broken_entries(mbf7_cpu* pool, int pool_size) {
 }
 
 int add_diagonal_compensation(mbf7_cpu* pool, int pool_size, unsigned int seed, int* rejected_out = nullptr) {
-    // Compensate for diagonal pair underrepresentation
-    // Expected diagonal pairs = pool_size * 0.985 * (7828354/2414682040998) * 0.5
-    // (0.985 accounts for ~1.5% rejection rate of broken (2,2) entries)
-    const double diagonal_prob = 7828354.0 / 2414682040998.0;
-    const double valid_fraction = 0.985; // Approximate fraction of valid entries
-    double expected_diagonal_additions = pool_size * valid_fraction * diagonal_prob * 0.5;
+    // Diagonal MBF7s (f,f) are underrepresented in the GPU pool, and not just by 2x.
+    // The kernel's retry walk (r1+1, r2+1) keeps a diagonal start diagonal, so (f,f) is only
+    // reached when the first draw has r1 == r2: about pool_size/N6 diagonals per batch (~8.6).
+    // Strict pairs, by symmetry over the shuffle, stay uniform among themselves.
+    // A uniform pool needs a fraction N6/C7 of the valid slots to be diagonal (~214 per batch).
+    // We overwrite random valid slots with random (f,f); tries that land on broken slots are skipped.
+    const double C7 = 2414682040998.0;                  // number of MBF7s, diagonal included
+    const double valid = pool_size - count_broken_entries(pool, pool_size);
+    const double target = valid * N6 / C7;              // diagonals a uniform pool would hold
+    const double natural = (double)pool_size / N6;      // diagonals the kernel produced (expected)
+    const double needed = (target - natural) / (1.0 - natural / valid);  // successful overwrites
+    double expected_diagonal_additions = needed * pool_size / valid;     // tries (broken ones skipped)
 
     std::mt19937 diag_rng(seed);
     std::poisson_distribution<int> poisson(expected_diagonal_additions);

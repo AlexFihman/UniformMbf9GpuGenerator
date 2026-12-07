@@ -158,8 +158,8 @@ Native format (little-endian):
 ### Statistical Uniformity
 
 **Diagonal Pair Compensation:**
-- MBF7 pairs (f, f) where f1 == f2 are naturally underrepresented by 2x
-- Poisson-distributed compensation adds ~100 diagonal pairs per batch
+- MBF7 pairs (f, f) are underrepresented about 25x, not 2x: the kernel retry walk (r1+1, r2+1) never reaches a diagonal unless the first draw has r1 == r2, so a raw 67M pool holds about 8.6 diagonals (measured 8.57/batch over 200 batches) where a uniform pool needs about 214
+- Compensation overwrites random valid slots with random (f,f); the Poisson mean is computed from the batch broken count (about 209 tries). Measured after compensation: 0.995 +/- 0.005 of the uniform target (2026-12-07)
 - Maintains uniform distribution across all valid MBF7s
 
 **GPU Shuffle:**
