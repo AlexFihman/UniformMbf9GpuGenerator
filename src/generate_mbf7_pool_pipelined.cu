@@ -9,6 +9,7 @@
 #include <mutex>
 #include <algorithm>
 #include <random>
+#include <cmath>
 #include <condition_variable>
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
@@ -92,6 +93,74 @@ void shuffle_on_gpu(mbf6* d_funclists6, int N6, unsigned int seed) {
     thrust::shuffle(dev_ptr, dev_ptr + N6, rng);
 }
 
+// ---------------------------------------------------------------------------------------------
+// MBF7 pool by line scan (2026-12-07). Replaces the retry walk below, which was biased:
+//  * a slot reached pair (a,b) only after the pairs before it failed, and those failures depend
+//    slightly on a and b (sampling without replacement from the shuffled list); simulated one
+//    level down this gave +-1.4% at N=168, +-0.08% at N=7581;
+//  * diagonals (f,f) were reached only from an r1 == r2 start, ~25x too rarely.
+// The scan visits a FIXED number of cells (i, j) of the shuffled list, chosen without looking at
+// their contents, and keeps EVERY comparable pair with f1 != f2 (either
+// orientation). So each strict MBF7 (low < high) has exactly the same expected count (2 cells
+// each); diagonals are discarded here and added on the CPU by exact Poisson thinning.
+// Unused pool slots are left as the (2,2) sentinel, which process_chunk skips.
+// ---------------------------------------------------------------------------------------------
+__device__ __forceinline__ unsigned int uniform_below(curandStatePhilox4_32_10_t* s, unsigned int n) {
+    // Lemire's method: exactly uniform in [0, n)
+    unsigned long long m = (unsigned long long)curand(s) * n;
+    unsigned int l = (unsigned int)m;
+    if (l < n) {
+        unsigned int t = (0u - n) % n;
+        while (l < t) { m = (unsigned long long)curand(s) * n; l = (unsigned int)m; }
+    }
+    return (unsigned int)(m >> 32);
+}
+
+__global__ void fill_sentinel(mbf7_cpu* pool, int pool_size) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < pool_size; i += gridDim.x * blockDim.x) {
+        pool[i].high = 2; pool[i].low = 2;
+    }
+}
+
+// Each warp scans segments: lane l at step k visits cell (s1 + 32k + l, s2 + 32k + l) mod N6, with
+// (s1, s2) uniform per segment. Every read is one coalesced 256-byte load per warp. Because the
+// list is uniformly shuffled, any cell set fixed without looking at contents gives every ordered
+// pair (a,b), a != b, the same expected count; that is all exactness needs.
+// All threads run the same number of iterations (warp-uniform), so warp-aggregated atomics are safe.
+__global__ void scan_mbf7_pool(const mbf6* fl, unsigned int N6, unsigned long long seed, mbf7_cpu* pool,
+                               unsigned int capacity, int lines_per_thread, int line_len, unsigned int* count) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int lane = threadIdx.x & 31;
+    curandStatePhilox4_32_10_t st;
+    curand_init(seed, tid >> 5, 0, &st);              // one random stream per warp (used by lane 0)
+    for (int l = 0; l < lines_per_thread; l++) {
+        unsigned int s1 = 0, s2 = 0;
+        if (lane == 0) { s1 = uniform_below(&st, N6); s2 = uniform_below(&st, N6); }
+        s1 = __shfl_sync(0xffffffffu, s1, 0);
+        s2 = __shfl_sync(0xffffffffu, s2, 0);
+        unsigned int r1 = (s1 + lane) % N6, r2 = (s2 + lane) % N6;
+        for (int k = 0; k < line_len; k++) {
+            mbf6 f1 = fl[r1], f2 = fl[r2], hi = 0, lo = 0;
+            bool hit = false;
+            if (f1 != f2) {
+                if (dev_cmp6f(f1, f2)) { hit = true; hi = f1; lo = f2; }
+                else if (dev_cmp6f(f2, f1)) { hit = true; hi = f2; lo = f1; }
+            }
+            unsigned int mask = __ballot_sync(0xffffffffu, hit);
+            unsigned int base = 0;
+            if (lane == 0 && mask) base = atomicAdd(count, __popc(mask));
+            base = __shfl_sync(0xffffffffu, base, 0);
+            if (hit) {
+                unsigned int idx = base + __popc(mask & ((1u << lane) - 1));
+                if (idx < capacity) { pool[idx].high = hi; pool[idx].low = lo; }
+            }
+            r1 += 32; if (r1 >= N6) r1 -= N6;
+            r2 += 32; if (r2 >= N6) r2 -= N6;
+        }
+    }
+}
+
+// Previous (biased) retry-walk kernel, kept for comparison only; not used.
 __global__ void generate_mbf7_pool(mbf6* funclists6, int N6, int seed_offset,
                                    mbf7_cpu* pool, int pool_size, int max_attempts) {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -302,49 +371,25 @@ int count_broken_entries(mbf7_cpu* pool, int pool_size) {
     return broken_count;
 }
 
-int add_diagonal_compensation(mbf7_cpu* pool, int pool_size, unsigned int seed, int* rejected_out = nullptr) {
-    // Diagonal MBF7s (f,f) are underrepresented in the GPU pool, and not just by 2x.
-    // The kernel's retry walk (r1+1, r2+1) keeps a diagonal start diagonal, so (f,f) is only
-    // reached when the first draw has r1 == r2: about pool_size/N6 diagonals per batch (~8.6).
-    // Strict pairs, by symmetry over the shuffle, stay uniform among themselves.
-    // A uniform pool needs a fraction N6/C7 of the valid slots to be diagonal (~214 per batch).
-    // We overwrite random valid slots with random (f,f); tries that land on broken slots are skipped.
-    const double C7 = 2414682040998.0;                  // number of MBF7s, diagonal included
-    const double valid = pool_size - count_broken_entries(pool, pool_size);
-    const double target = valid * N6 / C7;              // diagonals a uniform pool would hold
-    const double natural = (double)pool_size / N6;      // diagonals the kernel produced (expected)
-    const double needed = (target - natural) / (1.0 - natural / valid);  // successful overwrites
-    double expected_diagonal_additions = needed * pool_size / valid;     // tries (broken ones skipped)
+const double C7 = 2414682040998.0;   // number of MBF7s, diagonal included
 
-    std::mt19937 diag_rng(seed);
-    std::poisson_distribution<int> poisson(expected_diagonal_additions);
-    int num_diagonal_to_add = poisson(diag_rng);
-
-    int replaced_count = 0;
-    int rejected_count = 0;
-
-    // Use rejection sampling - pick random slots and skip broken ones
-    for (int i = 0; i < num_diagonal_to_add; i++) {
-        int slot = diag_rng() % pool_size;
-
-        // Skip broken entries (rejection sampling)
-        if (pool[slot].high == 2 && pool[slot].low == 2) {
-            rejected_count++;
-            continue;
-        }
-
-        int r = diag_rng() % N6;
-        mbf6 f = funclists[6][r];
+int add_diagonals(mbf7_cpu* pool, int n, unsigned int seed) {
+    // pool[0..n) holds strict MBF7s only, uniform among themselves. A uniform pool has each slot
+    // diagonal with probability p = N6/C7. Poisson(lambda) overwrites at uniformly random slots
+    // hit each slot independently Poisson(lambda/n) times, so with lambda = -n ln(1-p) each slot
+    // ends up diagonal with probability exactly p, and its f is uniform over the N6 MBF6s.
+    if (n <= 0) return 0;
+    std::mt19937_64 rng(((unsigned long long)seed << 32) ^ 0x9e3779b97f4a7c15ULL);
+    std::poisson_distribution<int> poisson(-(double)n * std::log1p(-(double)N6 / C7));
+    std::uniform_int_distribution<int> slot_dist(0, n - 1), f_dist(0, N6 - 1);
+    int k = poisson(rng);
+    for (int i = 0; i < k; i++) {
+        int slot = slot_dist(rng);
+        mbf6 f = funclists[6][f_dist(rng)];
         pool[slot].high = f;
         pool[slot].low = f;
-        replaced_count++;
     }
-
-    if (rejected_out) {
-        *rejected_out = rejected_count;
-    }
-
-    return replaced_count;
+    return k;
 }
 
 unsigned int get_random_seed() {
@@ -367,11 +412,13 @@ int main(int argc, char* argv[]) {
 
     int num_iterations = atoi(argv[2]);
     int num_cpu_threads = atoi(argv[3]);
-    const int max_attempts = 50;
+    const int line_len = 64;            // cells per scanned line
+    const int gpu_threads = 256;
+    const int gpu_blocks = 256;
 
     cout << "Pipelined Configuration:" << endl;
     cout << "  Iterations: " << num_iterations << endl;
-    cout << "  GPU max attempts: " << max_attempts << " (hardcoded)" << endl;
+    cout << "  GPU: line scan, " << line_len << " cells per line, keep every strict pair (exact)" << endl;
     cout << "  CPU threads: " << num_cpu_threads << endl;
 
     double setupStart = TimeMillis();
@@ -426,34 +473,60 @@ int main(int argc, char* argv[]) {
     double total_copy_time = 0;
     double total_proc_time = 0;
 
-    int gpu_threads = 256;
-    int gpu_blocks = 32;
+    // Cells per batch: fixed in advance (never depends on what the cells contain), sized so the
+    // expected number of strict pairs is 99% of the pool. Hit rate per cell = 2(C7 - N6)/N6^2.
+    const double hit_rate = 2.0 * (C7 - N6) / ((double)N6 * N6);
+    const long long threads_total = (long long)gpu_threads * gpu_blocks;
+    const int lines_per_thread = (int)(0.99 * pool_size / hit_rate / (threads_total * line_len));
+    const double cells = (double)lines_per_thread * line_len * threads_total;
+    cout << "  Cells per batch: " << cells << " (" << lines_per_thread << " lines/thread), expected strict pairs: "
+         << cells * hit_rate << " of " << pool_size << endl;
+
+    unsigned int* d_count;
+    unsigned int* h_count;
+    cudaMalloc(&d_count, sizeof(unsigned int));
+    cudaMallocHost(&h_count, sizeof(unsigned int));
+
+    // Launch one batch into dst (async on stream); returns its seed.
+    auto launch_batch = [&](mbf7_cpu* dst) {
+        unsigned int seed = get_random_seed();
+        unsigned long long seed64 = ((unsigned long long)get_random_seed() << 32) | seed;
+        shuffle_on_gpu(d_funclists6, N6, seed);   // (CPU keeps the original unshuffled array)
+        fill_sentinel<<<1024, 256, 0, stream>>>(d_pool, pool_size);
+        cudaMemsetAsync(d_count, 0, sizeof(unsigned int), stream);
+        scan_mbf7_pool<<<gpu_blocks, gpu_threads, 0, stream>>>(
+            d_funclists6, N6, seed64, d_pool, pool_size, lines_per_thread, line_len, d_count);
+        cudaMemcpyAsync(dst, d_pool, pool_size * sizeof(mbf7_cpu), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_count, d_count, sizeof(unsigned int), cudaMemcpyDeviceToHost, stream);
+        return seed;
+    };
+    // After the stream is synchronized: check the count, add diagonals. Returns strict pairs found.
+    auto finish_batch = [&](mbf7_cpu* dst, unsigned int seed, int* added) {
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) { cerr << "CUDA error: " << cudaGetErrorString(err) << endl; exit(1); }
+        unsigned int n = *h_count;
+        if (n > (unsigned int)pool_size) {   // ~60 sigma away; never drop data silently
+            cerr << "Pool overflow: " << n << " strict pairs > " << pool_size << endl; exit(1);
+        }
+        *added = add_diagonals(dst, (int)n, seed);
+        return (int)n;
+    };
 
     // Pipeline: overlap GPU generation with CPU processing
     double pipeline_start = TimeMillis();
 
     // Generate first batch
-    unsigned int seed_offset = get_random_seed();
-
     double gen_start = TimeMillis();
-    // Shuffle on GPU for randomness (CPU keeps original unshuffled array)
-    shuffle_on_gpu(d_funclists6, N6, seed_offset);
-
-    generate_mbf7_pool<<<gpu_blocks, gpu_threads, 0, stream>>>(
-        d_funclists6, N6, seed_offset, d_pool, pool_size, max_attempts);
-    cudaMemcpyAsync(h_pool_A, d_pool, pool_size * sizeof(mbf7_cpu),
-                    cudaMemcpyDeviceToHost, stream);
+    unsigned int seed_offset = launch_batch(h_pool_A);
     cudaStreamSynchronize(stream);
     double gen_end = TimeMillis();
     total_gen_time += (gen_end - gen_start);
 
-    // Compensate for diagonal pair underrepresentation
-    int broken_count = count_broken_entries(h_pool_A, pool_size);
-    int rejected = 0;
-    int diagonal_replaced = add_diagonal_compensation(h_pool_A, pool_size, seed_offset, &rejected);
+    int added = 0;
+    int strict_n = finish_batch(h_pool_A, seed_offset, &added);
     cout << "First batch stats:" << endl;
-    cout << "  Broken (2,2) entries: " << broken_count << " (" << (100.0 * broken_count / pool_size) << "%)" << endl;
-    cout << "  Added diagonal pairs: " << diagonal_replaced << ", rejected: " << rejected << endl;
+    cout << "  Strict pairs: " << strict_n << " (" << (100.0 * strict_n / pool_size) << "% of pool)" << endl;
+    cout << "  Added diagonal pairs: " << added << endl;
 
     // Main pipelined loop
     for (int iter = 0; iter < num_iterations; iter++) {
@@ -463,15 +536,7 @@ int main(int argc, char* argv[]) {
         // Start GPU generation for NEXT batch (if not last iteration)
         double gen_start_iter = TimeMillis();
         if (iter < num_iterations - 1) {
-            seed_offset = get_random_seed();
-
-            // Shuffle on GPU for randomness (CPU keeps original unshuffled array)
-            shuffle_on_gpu(d_funclists6, N6, seed_offset);
-
-            generate_mbf7_pool<<<gpu_blocks, gpu_threads, 0, stream>>>(
-                d_funclists6, N6, seed_offset, d_pool, pool_size, max_attempts);
-            cudaMemcpyAsync(next_pool, d_pool, pool_size * sizeof(mbf7_cpu),
-                            cudaMemcpyDeviceToHost, stream);
+            seed_offset = launch_batch(next_pool);
         }
 
         // Process CURRENT batch on CPU (in parallel with GPU generating next)
@@ -504,15 +569,10 @@ int main(int argc, char* argv[]) {
             double gen_end_iter = TimeMillis();
             total_gen_time += (gen_end_iter - gen_start_iter);
 
-            // Add diagonal pairs to next_pool to compensate for underrepresentation
+            int added_iter = 0;
+            int strict_iter = finish_batch(next_pool, seed_offset, &added_iter);
             if ((iter + 2) % 10 == 0) {
-                int broken_iter = count_broken_entries(next_pool, pool_size);
-                int rejected_iter = 0;
-                int diagonal_replaced_iter = add_diagonal_compensation(next_pool, pool_size, seed_offset, &rejected_iter);
-                cout << "  Next batch: Broken=" << broken_iter << " (" << (100.0 * broken_iter / pool_size)
-                     << "%), Added=" << diagonal_replaced_iter << ", Rejected=" << rejected_iter << endl;
-            } else {
-                add_diagonal_compensation(next_pool, pool_size, seed_offset);
+                cout << "  Next batch: Strict=" << strict_iter << ", Diagonals added=" << added_iter << endl;
             }
         }
 
@@ -545,7 +605,7 @@ int main(int argc, char* argv[]) {
 
     // Summary
     cout << "\n=== Final Summary ===" << endl;
-    cout << "Configuration: " << max_attempts << " attempts, " << num_cpu_threads << " CPU threads (PIPELINED)" << endl;
+    cout << "Configuration: line scan (" << line_len << " cells/line), " << num_cpu_threads << " CPU threads (PIPELINED)" << endl;
     cout << "Iterations: " << num_iterations << endl;
     cout << "Total time: " << total_time << " seconds" << endl;
     cout << "  Setup: " << (setupEnd - setupStart) << "s" << endl;
@@ -560,6 +620,8 @@ int main(int argc, char* argv[]) {
     // Cleanup
     cudaFree(d_funclists6);
     cudaFree(d_pool);
+    cudaFree(d_count);
+    cudaFreeHost(h_count);
     delete[] h_pool_A;
     delete[] h_pool_B;
 

@@ -18,7 +18,8 @@ High-performance GPU-accelerated generator for random Monotone Boolean Functions
 
 ## Performance
 
-- **Current (Optimized Pipelined v5):** 239 MBF9/sec
+- **Current (line scan, 2026-12-07):** 293 MBF9/sec on a GTX 1660 SUPER (exact MBF7 pool, see Statistical Uniformity)
+- **Previous (Optimized Pipelined v5):** 239 MBF9/sec on an RTX 5060 Ti, about 150/sec on a GTX 1660 SUPER (slightly biased, see below)
 - **Previous (Pipelined v4):** 18.56 MBF9/sec
 - **CPU (baremetal):** 2.86 MBF9/sec
 - **Speedup vs CPU:** 83.6x
@@ -28,14 +29,13 @@ High-performance GPU-accelerated generator for random Monotone Boolean Functions
 The generator uses a three-level hierarchical construction:
 
 1. **MBF6 → MBF7** (64-bit → 128-bit)
-   - GPU generates ~67M MBF7 pairs per batch
-   - Failure rate: ~1.65% (broken entries)
+   - GPU scans a fixed ~843M cells of the shuffled MBF6 list and keeps every comparable pair: ~66.4M MBF7s per batch (99% of the pool)
    - GPU shuffle every iteration for uniform distribution
 
 2. **MBF7 → MBF8** (128-bit → 256-bit)
    - CPU processes MBF7 pool in parallel (8 threads)
    - ~636K MBF8s per batch
-   - Diagonal pair compensation for statistical uniformity
+   - Diagonal MBF7s (f,f) added by exact Poisson thinning before pairing
 
 3. **MBF8 → MBF9** (256-bit → 512-bit)
    - Sequential pairing with monotonicity checks
@@ -157,15 +157,27 @@ Native format (little-endian):
 
 ### Statistical Uniformity
 
-**Diagonal Pair Compensation:**
-- MBF7 pairs (f, f) are underrepresented about 25x, not 2x: the kernel retry walk (r1+1, r2+1) never reaches a diagonal unless the first draw has r1 == r2, so a raw 67M pool holds about 8.6 diagonals (measured 8.57/batch over 200 batches) where a uniform pool needs about 214
-- Compensation overwrites random valid slots with random (f,f); the Poisson mean is computed from the batch broken count (about 209 tries). Measured after compensation: 0.995 +/- 0.005 of the uniform target (2026-12-07)
-- Maintains uniform distribution across all valid MBF7s
+**Exact MBF7 pool (line scan, 2026-12-07):**
+- Each warp scans segments of cells (s1 + i, s2 + i) of the shuffled MBF6 list, 32 adjacent cells per step (coalesced reads).
+  The number of cells per batch is fixed in advance and the cells are chosen without looking at their contents.
+- Every comparable pair with f1 != f2 is kept, in either orientation. Since the list is uniformly shuffled, every ordered pair
+  of distinct functions has the same expected count, so every strict MBF7 (low < high) is equally likely.
+- Diagonals (f,f) are discarded on the GPU. On the CPU, Poisson(lambda = -n ln(1 - N6/D7)) overwrites at random slots of the n strict
+  entries make each slot diagonal with probability exactly N6/D7, with f uniform. Measured: 0.9993 +/- 0.003 of target over 520 batches.
+- Unused pool slots (about 1%) keep the (2,2) sentinel and are skipped.
+
+**Why the previous kernel was replaced:** it walked (r1+1, r2+1) until it found a comparable pair. Two biases:
+- Diagonals were reached only from an r1 == r2 start: about 8.6 per batch instead of about 214 (25x under, not 2x as assumed).
+  The old compensation added about 105, leaving diagonals about 47% under-represented.
+- A slot landed on (a,b) only after the pairs before it failed, and those failures depend slightly on a and b
+  (the rest of the shuffled list excludes them). Simulated one level down: up to 1.4% bias at N=168, 0.08% at N=7581;
+  extrapolated to N6 about 1e-6. The line scan has neither problem (simulated flat at both levels).
+- Files generated before 2026-12-07 carry these (tiny) biases.
 
 **GPU Shuffle:**
 - Thrust shuffle on GPU before each batch
 - Different random permutation every iteration
-- Ensures uniform sampling from MBF6 space
+- Exactness of the line scan relies on this permutation being uniform
 
 **Bidirectional MBF8 Comparison:**
 - MBF8→MBF9 checks both (f81, f82) and (f82, f81) orderings
